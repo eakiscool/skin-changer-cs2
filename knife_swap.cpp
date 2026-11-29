@@ -189,6 +189,8 @@ static bool InstallHook10(uint8_t* target, const char* expect10, void* hook, voi
 
 static bool Matches(const char* s)
 {
+    size_t len = strlen(s);
+    if (len < 5 || strcmp(s + len - 5, ".vmdl") != 0) return false;   // models only, never animgraphs/materials/etc.
     size_t i = 0;
     while (i <= g_match.size()) {
         size_t j = g_match.find('|', i);
@@ -254,7 +256,7 @@ struct Pending { void* w; LONG due; int tries; int lastAlgo; };
 static std::vector<Pending> g_pending;
 static std::vector<void*> g_modelDone;          // knives whose model we already swapped (no repeat swaps)
 static bool g_rebindForce = false;              // rebind even when the algorithm isn't 2 (experimental)
-static volatile LONG g_modelCalls = 0, g_seenStages = 0, g_heartbeats = 0;
+static volatile LONG g_modelCalls = 0, g_seenStages = 0, g_heartbeats = 0, g_stale = 0;
 static bool g_pathArgIsItem = true;
 static volatile LONG g_applied = 0, g_exc = 0, g_tick = 0, g_reapplied = 0;
 static uint32_t g_reapply = 0;                  // 0 = never re-assert
@@ -346,6 +348,14 @@ static void SetKnifeModel(void* w, const char* path)
     // oSetModel is the trampoline to the wrapper we proved takes (entity, const char*).
     if (oSetModel) oSetModel(w, path);
     else if (fnChangeModel) fnChangeModel(w, path);
+}
+
+static void ForgetKnife(void* e)
+{
+    for (size_t i = 0; i < g_pending.size(); i++)
+        if (g_pending[i].w == e) { g_pending.erase(g_pending.begin() + i); break; }
+    for (size_t i = 0; i < g_modelDone.size(); i++)
+        if (g_modelDone[i] == e) { g_modelDone.erase(g_modelDone.begin() + i); break; }
 }
 
 static bool IsDone(void* w)
@@ -456,7 +466,17 @@ static int64_t __fastcall hkFSN(int64_t a1, int stage)
         if ((t % 600) == 0 && InterlockedIncrement(&g_heartbeats) <= 40)
             Log("alive: tick=%ld knives=%u definitions-changed=%ld", t, (unsigned)g_knives.size(), g_applied);
 
-        for (size_t i = 0; i < g_knives.size(); i++) ApplyGuarded((uint8_t*)g_knives[i]);
+        for (size_t i = 0; i < g_knives.size(); ) {
+            if (!IsKnife(g_knives[i])) {                            // freed or reused memory: stop touching it
+                void* dead = g_knives[i];
+                g_knives.erase(g_knives.begin() + i);
+                ForgetKnife(dead);
+                if (InterlockedIncrement(&g_stale) <= 10) Log("dropped stale knife entity %p", dead);
+                continue;
+            }
+            ApplyGuarded((uint8_t*)g_knives[i]);
+            i++;
+        }
 
         for (size_t i = 0; i < g_pending.size(); ) {
             Pending& pd = g_pending[i];
@@ -554,7 +574,7 @@ static DWORD WINAPI Init(LPVOID)
     std::string dir = DllDir();
     g_log = fopen((dir + "knife_swap.log").c_str(), "w");
     g_prevFilter = SetUnhandledExceptionFilter(CrashLogger);
-    Log("knife_swap loaded. BUILD v10 (stage + once-per-knife).");
+    Log("knife_swap loaded. BUILD v11 (models-only redirect, stale check).");
 
     std::string ini = dir + "knife_swap.ini";
     g_target = ReadIni(ini, "target_model", "");
