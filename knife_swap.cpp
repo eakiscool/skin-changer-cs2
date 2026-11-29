@@ -130,13 +130,26 @@ static volatile LONG g_logged = 0;
 static bool g_logAll = false;
 static volatile LONG g_all = 0;
 
+// match_substring may hold several patterns separated by '|'
+static bool Matches(const char* s)
+{
+    size_t i = 0;
+    while (i <= g_match.size()) {
+        size_t j = g_match.find('|', i);
+        if (j == std::string::npos) j = g_match.size();
+        if (j > i && strstr(s, g_match.substr(i, j - i).c_str())) return true;
+        i = j + 1;
+    }
+    return false;
+}
+
 static void __fastcall hkSetModel(void* self, const char* model)
 {
     if (g_logAll && InterlockedIncrement(&g_all) <= 400)
         Log("SetModel(%p, %s)", self,
             (model && !IsBadReadPtr(model, 1)) ? model : "(not a string)");
 
-    if (model && !g_target.empty() && strstr(model, g_match.c_str()) && g_target != model) {
+    if (model && !g_target.empty() && Matches(model) && g_target != model) {
         if (InterlockedIncrement(&g_logged) <= 20)
             Log("swap: %s -> %s", model, g_target.c_str());
         oSetModel(self, g_target.c_str());
@@ -159,9 +172,12 @@ static void* __fastcall hkRes(void* self, void* out, const char* name,
                               void* a4, void* a5, void* a6, void* a7, void* a8)
 {
     if (name && !IsBadReadPtr(name, 1)) {
-        if (g_logAll && InterlockedIncrement(&g_resAll) <= 60)
+        if (g_logAll &&
+            (strstr(name, "weapons/") || strstr(name, "knife") || strstr(name, "agents/") ||
+             strstr(name, "arms")) &&
+            InterlockedIncrement(&g_resAll) <= 500)
             Log("res(%s)", name);
-        if (!g_target.empty() && strstr(name, g_match.c_str()) && g_target != name) {
+        if (!g_target.empty() && Matches(name) && g_target != name) {
             if (InterlockedIncrement(&g_resSwap) <= 20)
                 Log("res swap: %s -> %s", name, g_target.c_str());
             return oRes(self, out, g_target.c_str(), a4, a5, a6, a7, a8);
@@ -178,7 +194,7 @@ static DWORD WINAPI Init(LPVOID)
 {
     std::string dir = DllDir();
     g_log = fopen((dir + "knife_swap.log").c_str(), "w");
-    Log("knife_swap loaded. BUILD v3 (resource hook).");
+    Log("knife_swap loaded. BUILD v4 (filtered log, multi-match).");
 
     std::string ini = dir + "knife_swap.ini";
     g_target = ReadIni(ini, "target_model", "");
