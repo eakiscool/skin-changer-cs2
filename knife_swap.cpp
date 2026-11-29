@@ -1,5 +1,11 @@
-// knife_swap.cpp - CS2 demo playback knife model swapper (offline / -insecure only)
-// Single file, no dependencies. Build with build.bat (see instructions).
+// knife_swap.cpp - CS2 demo knife changer (offline / -insecure only). BUILD v5.
+//
+// Part 1 (menu): hooks the by-name model lookup and swaps knife paths. Works in the main menu.
+// Part 2 (demo): tracks knife entities via CGameEntitySystem OnAdd/OnRemove and, on every
+//                FrameStageNotify, rewrites their item definition / subclass, reloads the
+//                model, and (optionally) rebinds the animgraph. Every signature and offset
+//                comes from knife_swap.ini so you can fix them without rebuilding.
+// Single file, no dependencies. Build with build.bat or the GitHub workflow.
 
 #include <windows.h>
 #include <cstdint>
@@ -12,16 +18,14 @@
 
 static HMODULE g_self = nullptr;
 static std::string g_target;
-static std::string g_match = "weapons/models/knife/";
+static std::string g_match = "weapons/models/knife/|weapon_knife";
 static std::string g_module = "client.dll";
 static FILE* g_log = nullptr;
+static bool g_logAll = false;
 
-// CBaseModelEntity::SetModel wrapper (from cs2-sdk.com), starts at function entry
 static const char* kSig =
     "40 53 48 83 EC 20 48 8B D9 4C 8B C2 48 8B 0D ? ? ? ? 48 8D 54 24 40 "
     "48 8B 01 FF 50 60 48 8B 54 24 40 48 8B CB E8 ? ? ? ? 48 83 C4 20 5B C3";
-
-// The 12 bytes we overwrite; all position-independent and on an instruction boundary.
 static const uint8_t kPrologue[12] =
     {0x40,0x53,0x48,0x83,0xEC,0x20,0x48,0x8B,0xD9,0x4C,0x8B,0xC2};
 
@@ -50,7 +54,12 @@ static std::string ReadIni(const std::string& ini, const char* key, const char* 
     return buf;
 }
 
-// ---- pattern scanning (executable sections only) ----------------------------
+static size_t ReadIniNum(const std::string& ini, const char* key)
+{
+    return (size_t)strtoull(ReadIni(ini, key, "0").c_str(), nullptr, 0);   // 0x.. or decimal
+}
+
+// ---- pattern scanning ---------------------------------------------------------
 
 static std::vector<int> ParsePattern(const std::string& s)
 {
@@ -68,69 +77,97 @@ static std::vector<int> ParsePattern(const std::string& s)
     return b;
 }
 
-static uint8_t* FindPattern(HMODULE mod, const char* sig)
+static bool MatchAt(const uint8_t* p, const std::vector<int>& pat)
+{
+    for (size_t k = 0; k < pat.size(); k++)
+        if (pat[k] != -1 && p[k] != (uint8_t)pat[k]) return false;
+    return true;
+}
+
+static uint8_t* FindPattern(HMODULE mod, const std::string& sig)
 {
     std::vector<int> p = ParsePattern(sig);
     if (p.empty()) return nullptr;
-
     auto base = (uint8_t*)mod;
     auto dos = (PIMAGE_DOS_HEADER)base;
     auto nt = (PIMAGE_NT_HEADERS)(base + dos->e_lfanew);
     auto sec = IMAGE_FIRST_SECTION(nt);
-
     for (unsigned s = 0; s < nt->FileHeader.NumberOfSections; s++, sec++) {
         if (!(sec->Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
         uint8_t* start = base + sec->VirtualAddress;
         size_t size = sec->Misc.VirtualSize;
         if (size < p.size()) continue;
-        for (size_t i = 0; i <= size - p.size(); i++) {
-            bool ok = true;
-            for (size_t k = 0; k < p.size(); k++) {
-                if (p[k] != -1 && start[i + k] != (uint8_t)p[k]) { ok = false; break; }
-            }
-            if (ok) return start + i;
-        }
+        for (size_t i = 0; i <= size - p.size(); i++)
+            if (MatchAt(start + i, p)) return start + i;
     }
     return nullptr;
 }
 
-// ---- tiny inline hook (12-byte "mov rax, imm64; jmp rax") ---------------------
+// ---- inline hook #1: 12-byte "mov rax,imm64; jmp rax" (menu SetModel wrapper) ------
 
-static bool InstallHook(uint8_t* target, void* hook, void** original)
+static bool InstallHook12(uint8_t* target, void* hook, void** original)
 {
     if (memcmp(target, kPrologue, sizeof(kPrologue)) != 0) {
         Log("function prologue doesn't match what I expected; not hooking.");
         return false;
     }
-
-    // Trampoline = stolen bytes + jump back to target+12.
     uint8_t* t = (uint8_t*)VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     if (!t) return false;
     memcpy(t, target, 12);
     t[12] = 0x48; t[13] = 0xB8; *(uint64_t*)(t + 14) = (uint64_t)(target + 12);
     t[22] = 0xFF; t[23] = 0xE0;
-
     DWORD old;
     if (!VirtualProtect(target, 12, PAGE_EXECUTE_READWRITE, &old)) return false;
     target[0] = 0x48; target[1] = 0xB8; *(uint64_t*)(target + 2) = (uint64_t)hook;
     target[10] = 0xFF; target[11] = 0xE0;
     VirtualProtect(target, 12, old, &old);
     FlushInstructionCache(GetCurrentProcess(), target, 12);
-
     *original = t;
     return true;
 }
 
-// ---- the detour ---------------------------------------------------------------
+// ---- inline hook #2: 6-byte "jmp [rip+disp32]" via a nearby stub; steals 10 bytes ----
+// The caller must verify the first 10 bytes are whole, position-independent instructions.
 
-using SetModel_t = void(__fastcall*)(void* self, const char* model);
-static SetModel_t oSetModel = nullptr;
-static volatile LONG g_logged = 0;
+static uint8_t* AllocNear(uint8_t* target)
+{
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    uintptr_t gran = si.dwAllocationGranularity;
+    uintptr_t t = (uintptr_t)target & ~(gran - 1);
+    const uintptr_t range = 0x70000000;
+    uintptr_t lo = (t > range) ? t - range : 0x10000;
+    for (uintptr_t a = t; a > lo; a -= gran) {
+        void* p = VirtualAlloc((void*)a, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (p) return (uint8_t*)p;
+    }
+    for (uintptr_t a = t + gran; a < t + range; a += gran) {
+        void* p = VirtualAlloc((void*)a, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (p) return (uint8_t*)p;
+    }
+    return nullptr;
+}
 
-static bool g_logAll = false;
-static volatile LONG g_all = 0;
+static bool InstallHook10(uint8_t* target, const char* expect10, void* hook, void** original)
+{
+    if (!MatchAt(target, ParsePattern(expect10))) { Log("hook10: prologue mismatch, skipped."); return false; }
+    uint8_t* P = AllocNear(target);
+    if (!P) { Log("hook10: no memory near target."); return false; }
+    *(uint64_t*)P = (uint64_t)hook;                 // slot read by the patched jmp
+    uint8_t* tr = P + 16;                           // trampoline
+    memcpy(tr, target, 10);
+    tr[10] = 0xFF; tr[11] = 0x25; *(int32_t*)(tr + 12) = 0; *(uint64_t*)(tr + 16) = (uint64_t)(target + 10);
+    DWORD old;
+    if (!VirtualProtect(target, 10, PAGE_EXECUTE_READWRITE, &old)) return false;
+    target[0] = 0xFF; target[1] = 0x25; *(int32_t*)(target + 2) = (int32_t)(P - (target + 6));
+    memset(target + 6, 0x90, 4);
+    VirtualProtect(target, 10, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), target, 10);
+    *original = tr;
+    return true;
+}
 
-// match_substring may hold several patterns separated by '|'
+// ---- Part 1: menu hooks ----------------------------------------------------------
+
 static bool Matches(const char* s)
 {
     size_t i = 0;
@@ -143,26 +180,21 @@ static bool Matches(const char* s)
     return false;
 }
 
+using SetModel_t = void(__fastcall*)(void* self, const char* model);
+static SetModel_t oSetModel = nullptr;
+static volatile LONG g_logged = 0, g_all = 0;
+
 static void __fastcall hkSetModel(void* self, const char* model)
 {
     if (g_logAll && InterlockedIncrement(&g_all) <= 400)
-        Log("SetModel(%p, %s)", self,
-            (model && !IsBadReadPtr(model, 1)) ? model : "(not a string)");
-
+        Log("SetModel(%p, %s)", self, (model && !IsBadReadPtr(model, 1)) ? model : "(not a string)");
     if (model && !g_target.empty() && Matches(model) && g_target != model) {
-        if (InterlockedIncrement(&g_logged) <= 20)
-            Log("swap: %s -> %s", model, g_target.c_str());
+        if (InterlockedIncrement(&g_logged) <= 20) Log("swap: %s -> %s", model, g_target.c_str());
         oSetModel(self, g_target.c_str());
         return;
     }
     oSetModel(self, model);
 }
-
-// ---- resource lookup hook ------------------------------------------------------
-// The SetModel wrapper calls vtable slot N of a global interface as
-// fn(iface, &out, name). We hook that slot directly (vtable pointer swap), so it
-// sees every by-name model lookup, not just those made through the wrapper.
-// Eight pointer-sized args are forwarded so extra register/stack args survive.
 
 using ResLookup_t = void*(__fastcall*)(void*, void*, const char*, void*, void*, void*, void*, void*);
 static ResLookup_t oRes = nullptr;
@@ -173,13 +205,11 @@ static void* __fastcall hkRes(void* self, void* out, const char* name,
 {
     if (name && !IsBadReadPtr(name, 1)) {
         if (g_logAll &&
-            (strstr(name, "weapons/") || strstr(name, "knife") || strstr(name, "agents/") ||
-             strstr(name, "arms")) &&
+            (strstr(name, "weapons/") || strstr(name, "knife") || strstr(name, "agents/") || strstr(name, "arms")) &&
             InterlockedIncrement(&g_resAll) <= 500)
             Log("res(%s)", name);
         if (!g_target.empty() && Matches(name) && g_target != name) {
-            if (InterlockedIncrement(&g_resSwap) <= 20)
-                Log("res swap: %s -> %s", name, g_target.c_str());
+            if (InterlockedIncrement(&g_resSwap) <= 20) Log("res swap: %s -> %s", name, g_target.c_str());
             return oRes(self, out, g_target.c_str(), a4, a5, a6, a7, a8);
         }
         if (g_logAll && strstr(name, "knife") && InterlockedIncrement(&g_resKnife) <= 20)
@@ -188,24 +218,207 @@ static void* __fastcall hkRes(void* self, void* out, const char* name,
     return oRes(self, out, name, a4, a5, a6, a7, a8);
 }
 
-// ---- setup thread -------------------------------------------------------------
+// ---- Part 2: demo knife changer ---------------------------------------------------
+
+static CRITICAL_SECTION g_cs;
+static std::vector<void*> g_knives;            // knife weapon entities currently alive
+static bool g_changerOn = false;
+static int g_stage = -1;                       // -1 = act on every FrameStageNotify
+static uint32_t g_wantDef = 0, g_wantSub = 0;
+static size_t g_offAttrMgr = 0, g_offItem = 0, g_offDef = 0, g_offQuality = 0, g_offSub = 0;
+static size_t g_offAnimCtrl = 0; static int g_animSlot = 15;
+static bool g_pathArgIsItem = true;
+static volatile LONG g_applied = 0, g_exc = 0;
+
+using ChangeModel_t = void*(__fastcall*)(void* weapon, const char* path);
+using GetModelPath_t = const char*(__fastcall*)(void* arg);
+static ChangeModel_t fnChangeModel = nullptr;
+static GetModelPath_t fnGetModelPath = nullptr;
+
+using EntEvent_t = void*(__fastcall*)(void*, void*, uint32_t, void*, void*, void*, void*, void*);
+static EntEvent_t oOnAdd = nullptr, oOnRemove = nullptr;
+using FSN_t = int64_t(__fastcall*)(int64_t, int);
+static FSN_t oFSN = nullptr;
+
+static uint32_t Murmur2(const void* key, int len, uint32_t seed)
+{
+    const uint32_t m = 0x5bd1e995; const int r = 24;
+    uint32_t h = seed ^ (uint32_t)len;
+    const uint8_t* d = (const uint8_t*)key;
+    while (len >= 4) {
+        uint32_t k = *(const uint32_t*)d;
+        k *= m; k ^= k >> r; k *= m;
+        h *= m; h ^= k;
+        d += 4; len -= 4;
+    }
+    switch (len) {
+        case 3: h ^= (uint32_t)d[2] << 16;
+        case 2: h ^= (uint32_t)d[1] << 8;
+        case 1: h ^= d[0]; h *= m;
+    }
+    h ^= h >> 13; h *= m; h ^= h >> 15;
+    return h;
+}
+
+static bool IsKnife(void* ent)
+{
+    if (!ent || IsBadReadPtr(ent, 0x20)) return false;
+    uint8_t* identity = *(uint8_t**)((uint8_t*)ent + 0x10);          // CEntityInstance::m_pEntity
+    if (!identity || IsBadReadPtr(identity, 0x28)) return false;
+    const char* cls = *(const char**)(identity + 0x20);              // CEntityIdentity::m_designerName
+    if (!cls || IsBadReadPtr(cls, 16)) return false;
+    return strstr(cls, "weapon_knife") != nullptr;
+}
+
+static void* __fastcall hkOnAdd(void* sys, void* ent, uint32_t handle,
+                                void* a4, void* a5, void* a6, void* a7, void* a8)
+{
+    void* r = oOnAdd(sys, ent, handle, a4, a5, a6, a7, a8);
+    if (IsKnife(ent)) {
+        EnterCriticalSection(&g_cs);
+        g_knives.push_back(ent);
+        LeaveCriticalSection(&g_cs);
+        Log("knife entity added: %p (index %u)", ent, handle & 0x7FFF);
+    }
+    return r;
+}
+
+static void* __fastcall hkOnRemove(void* sys, void* ent, uint32_t handle,
+                                   void* a4, void* a5, void* a6, void* a7, void* a8)
+{
+    EnterCriticalSection(&g_cs);
+    for (size_t i = 0; i < g_knives.size(); i++)
+        if (g_knives[i] == ent) { g_knives.erase(g_knives.begin() + i); break; }
+    LeaveCriticalSection(&g_cs);
+    return oOnRemove(sys, ent, handle, a4, a5, a6, a7, a8);
+}
+
+static void ApplyKnife(uint8_t* w)
+{
+    uint8_t* item = w + g_offAttrMgr + g_offItem;
+    uint16_t* pDef = (uint16_t*)(item + g_offDef);
+    if (*pDef == (uint16_t)g_wantDef) return;                      // already converted
+
+    LONG n = InterlockedIncrement(&g_applied);
+    if (n <= 10) Log("apply: knife %p def %u -> %u", w, (unsigned)*pDef, g_wantDef);
+
+    *pDef = (uint16_t)g_wantDef;
+    *(int32_t*)(item + g_offQuality) = 3;                          // star quality
+    if (g_offSub) *(uint32_t*)(w + g_offSub) = g_wantSub;   // optional until you fill off_subclass
+
+    if (fnGetModelPath && fnChangeModel) {
+        const char* path = fnGetModelPath(g_pathArgIsItem ? (void*)item : (void*)w);
+        if (path && !IsBadReadPtr(path, 8) && strstr(path, ".vmdl")) {
+            if (n <= 10) Log("apply: model path '%s'", path);
+            fnChangeModel(w, path);
+        } else if (n <= 10) {
+            Log("apply: GetModelPath returned nothing usable (try modelpath_arg=weapon/item)");
+        }
+    }
+    if (g_offAnimCtrl) {                                            // optional, untested
+        void* ctrl = w + g_offAnimCtrl;
+        void** vt = *(void***)ctrl;
+        if (vt && !IsBadReadPtr(vt, (size_t)(g_animSlot + 1) * 8))
+            ((void(__fastcall*)(void*, int))vt[g_animSlot])(ctrl, 2);
+    }
+}
+
+static void ApplyGuarded(uint8_t* w)
+{
+#ifdef _MSC_VER
+    __try { ApplyKnife(w); }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (InterlockedIncrement(&g_exc) <= 5) Log("exception while changing knife %p", w);
+        if (g_exc > 5) g_changerOn = false;
+    }
+#else
+    ApplyKnife(w);
+#endif
+}
+
+static int64_t __fastcall hkFSN(int64_t a1, int stage)
+{
+    int64_t r = oFSN(a1, stage);
+    if (g_changerOn && (g_stage < 0 || stage == g_stage)) {
+        EnterCriticalSection(&g_cs);
+        for (size_t i = 0; i < g_knives.size(); i++) ApplyGuarded((uint8_t*)g_knives[i]);
+        LeaveCriticalSection(&g_cs);
+    }
+    return r;
+}
+
+static void SetupKnifeChanger(HMODULE mod, const std::string& ini)
+{
+    if (!atoi(ReadIni(ini, "knife_changer", "0").c_str())) { Log("knife_changer=0, skipped."); return; }
+
+    g_wantDef = (uint32_t)ReadIniNum(ini, "knife_defindex");
+    g_offAttrMgr = ReadIniNum(ini, "off_attrmgr");
+    g_offItem = ReadIniNum(ini, "off_item");
+    g_offDef = ReadIniNum(ini, "off_defindex");
+    g_offQuality = ReadIniNum(ini, "off_quality");
+    g_offSub = ReadIniNum(ini, "off_subclass");
+    g_offAnimCtrl = ReadIniNum(ini, "off_animctrl");
+    g_animSlot = atoi(ReadIni(ini, "animgraph_slot", "15").c_str());
+    g_stage = atoi(ReadIni(ini, "fsn_stage", "-1").c_str());
+    g_pathArgIsItem = ReadIni(ini, "modelpath_arg", "item") != "weapon";
+
+    std::string missing;
+    if (!g_wantDef) missing += " knife_defindex";
+    if (!g_offAttrMgr) missing += " off_attrmgr";
+    if (!g_offItem) missing += " off_item";
+    if (!g_offDef) missing += " off_defindex";
+    if (!g_offQuality) missing += " off_quality";
+    if (!missing.empty()) { Log("knife changer disabled, set these in the ini:%s", missing.c_str()); return; }
+
+    std::string num = std::to_string(g_wantDef);                    // lowercase decimal string
+    g_wantSub = Murmur2(num.data(), (int)num.size(), 0x31415926u);
+    Log("knife changer: def=%u subclass=0x%08X%s", g_wantDef, g_wantSub,
+        g_offSub ? "" : " (off_subclass not set: subclass will NOT be written)");
+
+    auto find = [&](const char* key, const char* def, const char* what) -> uint8_t* {
+        std::string sig = ReadIni(ini, key, def);
+        uint8_t* p = FindPattern(mod, sig);
+        if (p) Log("%s at %s+0x%llX", what, g_module.c_str(), (unsigned long long)(p - (uint8_t*)mod));
+        else   Log("%s: signature not found", what);
+        return p;
+    };
+    uint8_t* fsn = find("sig_fsn", "48 89 5C 24 ? 48 89 6C 24 ? 57 48 83 EC ? 48 8B F9 33 ED", "FrameStageNotify");
+    uint8_t* add = find("sig_onadd",
+        "48 89 74 24 ? 57 48 83 EC ? 41 B9 ? ? ? ? 41 8B C0 41 23 C1 48 8B F2 41 83 F8 ? 48 8B F9 44 0F 45 C8 41 81 F9 ? ? ? ? 73 ? FF 81",
+        "OnAddEntity");
+    uint8_t* rem = find("sig_onremove",
+        "48 89 74 24 ? 57 48 83 EC ? 41 B9 ? ? ? ? 41 8B C0 41 23 C1 48 8B F2 41 83 F8 ? 48 8B F9 44 0F 45 C8 41 81 F9 ? ? ? ? 73 ? FF 89",
+        "OnRemoveEntity");
+    fnChangeModel = (ChangeModel_t)find("sig_changemodel",
+        "40 53 48 83 EC ? 48 8B D9 4C 8B C2 48 8B 0D ? ? ? ? 48 8D 54 24", "ChangeModel");
+    fnGetModelPath = (GetModelPath_t)find("sig_getmodelpath",
+        "48 89 5C 24 10 56 48 83 EC 20 48 8B 1D", "GetModelPath");
+    if (!fsn || !add || !rem) { Log("need FrameStageNotify/OnAdd/OnRemove; knife changer off."); return; }
+
+    // Hook remove first so nothing we hold can outlive an entity.
+    const char* sigA = "48 89 74 24 ? 57 48 83 EC ?";                // OnAdd/OnRemove: first 10 bytes
+    const char* sigF = "48 89 5C 24 ? 48 89 6C 24 ?";               // FrameStageNotify: first 10 bytes
+    if (!InstallHook10(rem, sigA, (void*)hkOnRemove, (void**)&oOnRemove)) { Log("OnRemove hook failed."); return; }
+    if (!InstallHook10(add, sigA, (void*)hkOnAdd, (void**)&oOnAdd)) { Log("OnAdd hook failed (OnRemove stays hooked, harmless)."); return; }
+    if (!InstallHook10(fsn, sigF, (void*)hkFSN, (void**)&oFSN)) { Log("FrameStageNotify hook failed."); return; }
+    g_changerOn = true;
+    Log("knife changer ready. Load the demo AFTER this line (entities created before it aren't tracked).");
+}
+
+// ---- setup thread -----------------------------------------------------------------
 
 static DWORD WINAPI Init(LPVOID)
 {
+    InitializeCriticalSection(&g_cs);
     std::string dir = DllDir();
     g_log = fopen((dir + "knife_swap.log").c_str(), "w");
-    Log("knife_swap loaded. BUILD v4 (filtered log, multi-match).");
+    Log("knife_swap loaded. BUILD v5 (knife changer).");
 
     std::string ini = dir + "knife_swap.ini";
     g_target = ReadIni(ini, "target_model", "");
-    g_match = ReadIni(ini, "match_substring", "weapons/models/knife/");
+    g_match = ReadIni(ini, "match_substring", "weapons/models/knife/|weapon_knife");
     g_module = ReadIni(ini, "module", "client.dll");
-    g_logAll = atoi(ReadIni(ini, "log_all", "1").c_str()) != 0;
-
-    if (g_target.empty()) {
-        Log("knife_swap.ini is missing 'target_model' (or the ini isn't next to the DLL).");
-        return 0;
-    }
+    g_logAll = atoi(ReadIni(ini, "log_all", "0").c_str()) != 0;
 
     HMODULE mod = nullptr;
     for (int i = 0; i < 1200 && !mod; i++) {
@@ -213,44 +426,38 @@ static DWORD WINAPI Init(LPVOID)
         if (!mod) Sleep(100);
     }
     if (!mod) { Log("%s never loaded.", g_module.c_str()); return 0; }
+    Sleep(2000);
 
-    uint8_t* fn = FindPattern(mod, kSig);
-    if (!fn) {
-        Log("signature not found in %s (game update, or wrong module?).", g_module.c_str());
-        return 0;
-    }
-    Log("found function at %s+0x%llX (expected 0xB6E1F0 on the build the site listed)",
-        g_module.c_str(), (unsigned long long)(fn - (uint8_t*)mod));
-
-    if (!InstallHook(fn, (void*)hkSetModel, (void**)&oSetModel)) { Log("hook failed."); return 0; }
-    Log("hooked. replacing '%s*' with '%s'", g_match.c_str(), g_target.c_str());
-
-    if (atoi(ReadIni(ini, "resource_hook", "1").c_str())) {
-        // fn+12: 48 8B 0D rel32 (mov rcx,[rip+x]) ; fn+27: FF 50 disp8 (call [rax+disp8])
-        if (fn[27] != 0xFF || fn[28] != 0x50) { Log("resource hook: unexpected bytes, skipped."); return 0; }
-        int slot = fn[29] / 8;
-        int32_t disp = *(int32_t*)(fn + 15);
-        void** ifacePtr = (void**)(fn + 19 + disp);
-        void* iface = nullptr;
-        for (int i = 0; i < 600 && !iface; i++) {
-            if (!IsBadReadPtr(ifacePtr, 8)) iface = *ifacePtr;
-            if (!iface) Sleep(100);
-        }
-        if (!iface) { Log("resource hook: interface pointer never became valid."); return 0; }
-        void** vtbl = *(void***)iface;
-        if (IsBadReadPtr(vtbl, (size_t)(slot + 1) * 8)) { Log("resource hook: bad vtable."); return 0; }
-        void** entry = &vtbl[slot];
-        Log("resource hook: iface=%p vtable=%p slot=%d fn=%p", iface, (void*)vtbl, slot, *entry);
-        DWORD old;
-        if (VirtualProtect(entry, 8, PAGE_READWRITE, &old)) {
-            oRes = (ResLookup_t)*entry;
-            *entry = (void*)hkRes;
-            VirtualProtect(entry, 8, old, &old);
-            Log("resource hook installed.");
-        } else {
-            Log("resource hook: VirtualProtect failed.");
+    if (!g_target.empty()) {
+        uint8_t* fn = FindPattern(mod, kSig);
+        if (!fn) {
+            Log("menu hook: signature not found in %s.", g_module.c_str());
+        } else if (InstallHook12(fn, (void*)hkSetModel, (void**)&oSetModel)) {
+            Log("menu hook: SetModel wrapper hooked at +0x%llX", (unsigned long long)(fn - (uint8_t*)mod));
+            if (atoi(ReadIni(ini, "resource_hook", "1").c_str()) && fn[27] == 0xFF && fn[28] == 0x50) {
+                int slot = fn[29] / 8;
+                void** ifacePtr = (void**)(fn + 19 + *(int32_t*)(fn + 15));
+                void* iface = nullptr;
+                for (int i = 0; i < 600 && !iface; i++) {
+                    if (!IsBadReadPtr(ifacePtr, 8)) iface = *ifacePtr;
+                    if (!iface) Sleep(100);
+                }
+                void** vtbl = iface ? *(void***)iface : nullptr;
+                if (vtbl && !IsBadReadPtr(vtbl, (size_t)(slot + 1) * 8)) {
+                    void** entry = &vtbl[slot];
+                    DWORD old;
+                    if (VirtualProtect(entry, 8, PAGE_READWRITE, &old)) {
+                        oRes = (ResLookup_t)*entry;
+                        *entry = (void*)hkRes;
+                        VirtualProtect(entry, 8, old, &old);
+                        Log("menu hook: resource lookup hooked (slot %d).", slot);
+                    }
+                }
+            }
         }
     }
+
+    SetupKnifeChanger(mod, ini);
     return 0;
 }
 
