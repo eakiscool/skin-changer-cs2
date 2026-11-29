@@ -145,13 +145,40 @@ static void __fastcall hkSetModel(void* self, const char* model)
     oSetModel(self, model);
 }
 
+// ---- resource lookup hook ------------------------------------------------------
+// The SetModel wrapper calls vtable slot N of a global interface as
+// fn(iface, &out, name). We hook that slot directly (vtable pointer swap), so it
+// sees every by-name model lookup, not just those made through the wrapper.
+// Eight pointer-sized args are forwarded so extra register/stack args survive.
+
+using ResLookup_t = void*(__fastcall*)(void*, void*, const char*, void*, void*, void*, void*, void*);
+static ResLookup_t oRes = nullptr;
+static volatile LONG g_resAll = 0, g_resSwap = 0, g_resKnife = 0;
+
+static void* __fastcall hkRes(void* self, void* out, const char* name,
+                              void* a4, void* a5, void* a6, void* a7, void* a8)
+{
+    if (name && !IsBadReadPtr(name, 1)) {
+        if (g_logAll && InterlockedIncrement(&g_resAll) <= 60)
+            Log("res(%s)", name);
+        if (!g_target.empty() && strstr(name, g_match.c_str()) && g_target != name) {
+            if (InterlockedIncrement(&g_resSwap) <= 20)
+                Log("res swap: %s -> %s", name, g_target.c_str());
+            return oRes(self, out, g_target.c_str(), a4, a5, a6, a7, a8);
+        }
+        if (g_logAll && strstr(name, "knife") && InterlockedIncrement(&g_resKnife) <= 20)
+            Log("res knife-ish (not swapped): %s", name);
+    }
+    return oRes(self, out, name, a4, a5, a6, a7, a8);
+}
+
 // ---- setup thread -------------------------------------------------------------
 
 static DWORD WINAPI Init(LPVOID)
 {
     std::string dir = DllDir();
     g_log = fopen((dir + "knife_swap.log").c_str(), "w");
-    Log("knife_swap loaded. BUILD v2 (diagnostic logging).");
+    Log("knife_swap loaded. BUILD v3 (resource hook).");
 
     std::string ini = dir + "knife_swap.ini";
     g_target = ReadIni(ini, "target_model", "");
@@ -181,6 +208,33 @@ static DWORD WINAPI Init(LPVOID)
 
     if (!InstallHook(fn, (void*)hkSetModel, (void**)&oSetModel)) { Log("hook failed."); return 0; }
     Log("hooked. replacing '%s*' with '%s'", g_match.c_str(), g_target.c_str());
+
+    if (atoi(ReadIni(ini, "resource_hook", "1").c_str())) {
+        // fn+12: 48 8B 0D rel32 (mov rcx,[rip+x]) ; fn+27: FF 50 disp8 (call [rax+disp8])
+        if (fn[27] != 0xFF || fn[28] != 0x50) { Log("resource hook: unexpected bytes, skipped."); return 0; }
+        int slot = fn[29] / 8;
+        int32_t disp = *(int32_t*)(fn + 15);
+        void** ifacePtr = (void**)(fn + 19 + disp);
+        void* iface = nullptr;
+        for (int i = 0; i < 600 && !iface; i++) {
+            if (!IsBadReadPtr(ifacePtr, 8)) iface = *ifacePtr;
+            if (!iface) Sleep(100);
+        }
+        if (!iface) { Log("resource hook: interface pointer never became valid."); return 0; }
+        void** vtbl = *(void***)iface;
+        if (IsBadReadPtr(vtbl, (size_t)(slot + 1) * 8)) { Log("resource hook: bad vtable."); return 0; }
+        void** entry = &vtbl[slot];
+        Log("resource hook: iface=%p vtable=%p slot=%d fn=%p", iface, (void*)vtbl, slot, *entry);
+        DWORD old;
+        if (VirtualProtect(entry, 8, PAGE_READWRITE, &old)) {
+            oRes = (ResLookup_t)*entry;
+            *entry = (void*)hkRes;
+            VirtualProtect(entry, 8, old, &old);
+            Log("resource hook installed.");
+        } else {
+            Log("resource hook: VirtualProtect failed.");
+        }
+    }
     return 0;
 }
 
