@@ -47,6 +47,25 @@ static std::string DllDir()
     return s.substr(0, s.find_last_of("\\/") + 1);
 }
 
+static LPTOP_LEVEL_EXCEPTION_FILTER g_prevFilter = nullptr;
+
+static LONG WINAPI CrashLogger(PEXCEPTION_POINTERS ep)
+{
+    void* addr = ep->ExceptionRecord->ExceptionAddress;
+    HMODULE m = nullptr;
+    char name[MAX_PATH] = "?";
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)addr, &m) && m)
+        GetModuleFileNameA(m, name, MAX_PATH);
+    const char* base = strrchr(name, '\\');
+    Log("CRASH: code=0x%08lX at %p (%s+0x%llX) access-info=%llu/%p",
+        ep->ExceptionRecord->ExceptionCode, addr, base ? base + 1 : name,
+        (unsigned long long)((uint8_t*)addr - (uint8_t*)m),
+        ep->ExceptionRecord->NumberParameters > 0 ? (unsigned long long)ep->ExceptionRecord->ExceptionInformation[0] : 0ULL,
+        ep->ExceptionRecord->NumberParameters > 1 ? (void*)ep->ExceptionRecord->ExceptionInformation[1] : nullptr);
+    return g_prevFilter ? g_prevFilter(ep) : EXCEPTION_CONTINUE_SEARCH;
+}
+
 static std::string ReadIni(const std::string& ini, const char* key, const char* def)
 {
     char buf[1024]{};
@@ -346,6 +365,7 @@ static void ApplyKnife(uint8_t* w)
             if (!converted ? (n <= 10) : (InterlockedIncrement(&g_reapplied) <= 5))
                 Log("model: %p -> '%s' (%s)", w, path, oSetModel ? "via hooked wrapper" : "via ChangeModel sig");
             SetKnifeModel(w, path);
+            if (!converted && n <= 10) Log("model: SetModel returned OK");
         } else if (!converted && n <= 10) {
             Log("model: no usable path (set target_model in the ini).");
         }
@@ -370,6 +390,7 @@ static void RebindAnim(uint8_t* w)
     if (k <= 10) Log("anim rebind: knife %p controller %p algorithm %d%s", w, ctrl, algo, algo == 2 ? "" : " (not 2, skipped)");
     if (algo != 2) return;
     ((void(__fastcall*)(void*, int))vt[g_animSlot])(ctrl, 2);
+    if (k <= 10) Log("anim rebind: call returned OK");
 }
 
 static void RebindGuarded(uint8_t* w)
@@ -490,7 +511,8 @@ static DWORD WINAPI Init(LPVOID)
     InitializeCriticalSection(&g_cs);
     std::string dir = DllDir();
     g_log = fopen((dir + "knife_swap.log").c_str(), "w");
-    Log("knife_swap loaded. BUILD v8 (anim rebind).");
+    g_prevFilter = SetUnhandledExceptionFilter(CrashLogger);
+    Log("knife_swap loaded. BUILD v9 (crash logging).");
 
     std::string ini = dir + "knife_swap.ini";
     g_target = ReadIni(ini, "target_model", "");
