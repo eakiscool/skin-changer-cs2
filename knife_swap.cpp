@@ -127,8 +127,15 @@ using SetModel_t = void(__fastcall*)(void* self, const char* model);
 static SetModel_t oSetModel = nullptr;
 static volatile LONG g_logged = 0;
 
+static bool g_logAll = false;
+static volatile LONG g_all = 0;
+
 static void __fastcall hkSetModel(void* self, const char* model)
 {
+    if (g_logAll && InterlockedIncrement(&g_all) <= 400)
+        Log("SetModel(%p, %s)", self,
+            (model && !IsBadReadPtr(model, 1)) ? model : "(not a string)");
+
     if (model && !g_target.empty() && strstr(model, g_match.c_str()) && g_target != model) {
         if (InterlockedIncrement(&g_logged) <= 20)
             Log("swap: %s -> %s", model, g_target.c_str());
@@ -144,12 +151,13 @@ static DWORD WINAPI Init(LPVOID)
 {
     std::string dir = DllDir();
     g_log = fopen((dir + "knife_swap.log").c_str(), "w");
-    Log("knife_swap loaded.");
+    Log("knife_swap loaded. BUILD v2 (diagnostic logging).");
 
     std::string ini = dir + "knife_swap.ini";
     g_target = ReadIni(ini, "target_model", "");
     g_match = ReadIni(ini, "match_substring", "weapons/models/knife/");
     g_module = ReadIni(ini, "module", "client.dll");
+    g_logAll = atoi(ReadIni(ini, "log_all", "1").c_str()) != 0;
 
     if (g_target.empty()) {
         Log("knife_swap.ini is missing 'target_model' (or the ini isn't next to the DLL).");
