@@ -250,8 +250,11 @@ static int g_animSlot = 15;
 static bool g_rebind = false;
 static int g_rebindDelay = 8;                   // FrameStageNotify calls to wait after SetModel before rebinding
 static volatile LONG g_rebinds = 0;
-struct Pending { void* w; LONG due; };
+struct Pending { void* w; LONG due; int tries; int lastAlgo; };
 static std::vector<Pending> g_pending;
+static std::vector<void*> g_modelDone;          // knives whose model we already swapped (no repeat swaps)
+static bool g_rebindForce = false;              // rebind even when the algorithm isn't 2 (experimental)
+static volatile LONG g_modelCalls = 0, g_seenStages = 0, g_heartbeats = 0;
 static bool g_pathArgIsItem = true;
 static volatile LONG g_applied = 0, g_exc = 0, g_tick = 0, g_reapplied = 0;
 static uint32_t g_reapply = 0;                  // 0 = never re-assert
@@ -318,6 +321,8 @@ static void* __fastcall hkOnRemove(void* sys, void* ent, uint32_t handle,
         if (g_knives[i] == ent) { g_knives.erase(g_knives.begin() + i); break; }
     for (size_t i = 0; i < g_pending.size(); i++)
         if (g_pending[i].w == ent) { g_pending.erase(g_pending.begin() + i); break; }
+    for (size_t i = 0; i < g_modelDone.size(); i++)
+        if (g_modelDone[i] == ent) { g_modelDone.erase(g_modelDone.begin() + i); break; }
     LeaveCriticalSection(&g_cs);
     return oOnRemove(sys, ent, handle, a4, a5, a6, a7, a8);
 }
@@ -343,6 +348,12 @@ static void SetKnifeModel(void* w, const char* path)
     else if (fnChangeModel) fnChangeModel(w, path);
 }
 
+static bool IsDone(void* w)
+{
+    for (size_t i = 0; i < g_modelDone.size(); i++) if (g_modelDone[i] == w) return true;
+    return false;
+}
+
 static void ApplyKnife(uint8_t* w)
 {
     uint8_t* item = w + g_offAttrMgr + g_offItem;
@@ -358,52 +369,63 @@ static void ApplyKnife(uint8_t* w)
         if (g_offSub) *(uint32_t*)(w + g_offSub) = g_wantSub;
     }
 
-    // Set the model right after converting, then keep re-asserting it in case the game resets it.
-    if (g_setModel && (!converted || (g_reapply && ((uint32_t)g_tick % g_reapply) == 0))) {
+    // Swap the model once per knife (not every time the game rewrites the definition).
+    bool modelSet = false;
+    if (g_setModel && ((!converted && !IsDone(w)) || (g_reapply && ((uint32_t)g_tick % g_reapply) == 0))) {
         const char* path = PickPath(w, item);
         if (path) {
-            if (!converted ? (n <= 10) : (InterlockedIncrement(&g_reapplied) <= 5))
-                Log("model: %p -> '%s' (%s)", w, path, oSetModel ? "via hooked wrapper" : "via ChangeModel sig");
+            LONG k = InterlockedIncrement(&g_modelCalls);
+            if (k <= 12) Log("model: %p -> '%s'", w, path);
             SetKnifeModel(w, path);
-            if (!converted && n <= 10) Log("model: SetModel returned OK");
+            if (k <= 12) Log("model: SetModel returned OK");
+            if (!IsDone(w)) g_modelDone.push_back(w);
+            modelSet = true;
         } else if (!converted && n <= 10) {
             Log("model: no usable path (set target_model in the ini).");
         }
     }
 
-    if (g_setModel && g_rebind && !converted) {                     // queue the animgraph rebind for a few frames later
+    if (modelSet && g_rebind) {                                     // rebind the animgraph once the model has had time to load
         bool queued = false;
         for (size_t i = 0; i < g_pending.size(); i++) if (g_pending[i].w == w) queued = true;
-        if (!queued) g_pending.push_back({w, g_tick + g_rebindDelay});
+        if (!queued) g_pending.push_back({w, g_tick + g_rebindDelay, 0, -1});
     }
 }
 
-static void RebindAnim(uint8_t* w)
+// Returns true when finished (rebound or gave up), false to try again a couple of frames later.
+static bool RebindAnim(uint8_t* w, Pending& pd)
 {
     uint8_t* body = *(uint8_t**)(w + g_offBody);                    // C_BaseEntity::m_CBodyComponent
-    if (!body || IsBadReadPtr(body, g_offAnimCtrl + 0x40)) { Log("anim rebind: bad body component %p", body); return; }
+    if (!body || IsBadReadPtr(body, g_offAnimCtrl + 0x40)) { Log("anim rebind: bad body component %p", body); return true; }
     uint8_t* ctrl = body + g_offAnimCtrl;                           // CBodyComponentBaseAnimGraph::m_animationController
     void** vt = *(void***)ctrl;
-    if (!vt || IsBadReadPtr(vt, (size_t)(g_animSlot + 1) * 8)) { Log("anim rebind: bad vtable %p", (void*)vt); return; }
+    if (!vt || IsBadReadPtr(vt, (size_t)(g_animSlot + 1) * 8)) { Log("anim rebind: bad vtable %p", (void*)vt); return true; }
     int algo = *(int*)(ctrl + g_offAlgo);                           // m_nAnimationAlgorithm
-    LONG k = InterlockedIncrement(&g_rebinds);
-    if (k <= 10) Log("anim rebind: knife %p controller %p algorithm %d%s", w, ctrl, algo, algo == 2 ? "" : " (not 2, skipped)");
-    if (algo != 2) return;
+    if (algo != pd.lastAlgo) {
+        if (InterlockedIncrement(&g_rebinds) <= 30) Log("anim: knife %p algorithm is %d (try %d)", w, algo, pd.tries);
+        pd.lastAlgo = algo;
+    }
+    if (algo != 2 && !g_rebindForce) return false;
+    Log("anim rebind: knife %p controller %p calling slot %d", w, ctrl, g_animSlot);
     ((void(__fastcall*)(void*, int))vt[g_animSlot])(ctrl, 2);
-    if (k <= 10) Log("anim rebind: call returned OK");
+    Log("anim rebind: call returned OK");
+    return true;
 }
 
-static void RebindGuarded(uint8_t* w)
+static bool RebindGuarded(uint8_t* w, Pending& pd)
 {
+    bool done = true;
 #ifdef _MSC_VER
-    __try { RebindAnim(w); }
+    __try { done = RebindAnim(w, pd); }
     __except (EXCEPTION_EXECUTE_HANDLER) {
         if (InterlockedIncrement(&g_exc) <= 5) Log("exception during anim rebind of %p", w);
         if (g_exc > 5) g_changerOn = false;
+        done = true;
     }
 #else
-    RebindAnim(w);
+    done = RebindAnim(w, pd);
 #endif
+    return done;
 }
 
 static void ApplyGuarded(uint8_t* w)
@@ -422,17 +444,36 @@ static void ApplyGuarded(uint8_t* w)
 static int64_t __fastcall hkFSN(int64_t a1, int stage)
 {
     int64_t r = oFSN(a1, stage);
+
+    if (stage >= -1 && stage < 30) {                                // note which stages the game really uses
+        LONG bit = 1L << (stage + 1);
+        if (!(g_seenStages & bit)) { InterlockedOr(&g_seenStages, bit); Log("FrameStageNotify: saw stage %d", stage); }
+    }
+
     if (g_changerOn && (g_stage < 0 || stage == g_stage)) {
-        InterlockedIncrement(&g_tick);
+        LONG t = InterlockedIncrement(&g_tick);
         EnterCriticalSection(&g_cs);
+        if ((t % 600) == 0 && InterlockedIncrement(&g_heartbeats) <= 40)
+            Log("alive: tick=%ld knives=%u definitions-changed=%ld", t, (unsigned)g_knives.size(), g_applied);
+
         for (size_t i = 0; i < g_knives.size(); i++) ApplyGuarded((uint8_t*)g_knives[i]);
+
         for (size_t i = 0; i < g_pending.size(); ) {
-            if (g_tick >= g_pending[i].due) {
-                void* w = g_pending[i].w;
-                g_pending.erase(g_pending.begin() + i);
-                for (size_t k = 0; k < g_knives.size(); k++)
-                    if (g_knives[k] == w) { RebindGuarded((uint8_t*)w); break; }
-            } else i++;
+            Pending& pd = g_pending[i];
+            if (g_tick < pd.due) { i++; continue; }
+            void* w = pd.w;
+            bool alive = false;
+            for (size_t k = 0; k < g_knives.size(); k++) if (g_knives[k] == w) { alive = true; break; }
+            bool done = !alive;
+            if (alive) {
+                done = RebindGuarded((uint8_t*)w, pd);
+                if (!done && ++pd.tries > 300) {
+                    Log("anim rebind: gave up on %p (algorithm stayed %d)", w, pd.lastAlgo);
+                    done = true;
+                }
+            }
+            if (done) g_pending.erase(g_pending.begin() + i);
+            else { pd.due = g_tick + 2; i++; }
         }
         LeaveCriticalSection(&g_cs);
     }
@@ -453,6 +494,7 @@ static void SetupKnifeChanger(HMODULE mod, const std::string& ini)
     g_offAnimCtrl = ReadIniNum(ini, "off_animctrl");
     { size_t a = ReadIniNum(ini, "off_animalgo"); if (a) g_offAlgo = a; }
     g_rebind = atoi(ReadIni(ini, "animgraph_rebind", "0").c_str()) != 0 && g_offBody && g_offAnimCtrl;
+    g_rebindForce = atoi(ReadIni(ini, "rebind_force", "0").c_str()) != 0;
     { int d = atoi(ReadIni(ini, "rebind_delay", "8").c_str()); g_rebindDelay = d > 0 ? d : 1; }
     g_animSlot = atoi(ReadIni(ini, "animgraph_slot", "15").c_str());
     g_stage = atoi(ReadIni(ini, "fsn_stage", "-1").c_str());
@@ -512,7 +554,7 @@ static DWORD WINAPI Init(LPVOID)
     std::string dir = DllDir();
     g_log = fopen((dir + "knife_swap.log").c_str(), "w");
     g_prevFilter = SetUnhandledExceptionFilter(CrashLogger);
-    Log("knife_swap loaded. BUILD v9 (crash logging).");
+    Log("knife_swap loaded. BUILD v10 (stage + once-per-knife).");
 
     std::string ini = dir + "knife_swap.ini";
     g_target = ReadIni(ini, "target_model", "");
