@@ -228,7 +228,8 @@ static uint32_t g_wantDef = 0, g_wantSub = 0;
 static size_t g_offAttrMgr = 0, g_offItem = 0, g_offDef = 0, g_offQuality = 0, g_offSub = 0;
 static size_t g_offAnimCtrl = 0; static int g_animSlot = 15;
 static bool g_pathArgIsItem = true;
-static volatile LONG g_applied = 0, g_exc = 0;
+static volatile LONG g_applied = 0, g_exc = 0, g_tick = 0, g_reapplied = 0;
+static uint32_t g_reapply = 64;                 // re-assert the model every N FrameStageNotify calls
 
 using ChangeModel_t = void*(__fastcall*)(void* weapon, const char* path);
 using GetModelPath_t = const char*(__fastcall*)(void* arg);
@@ -293,29 +294,55 @@ static void* __fastcall hkOnRemove(void* sys, void* ent, uint32_t handle,
     return oOnRemove(sys, ent, handle, a4, a5, a6, a7, a8);
 }
 
+static const char* PickPath(uint8_t* w, uint8_t* item)
+{
+    // Prefer the known-good path from the ini (the menu swap proves it loads).
+    if (g_target.find(".vmdl") != std::string::npos) return g_target.c_str();
+    if (fnGetModelPath) {
+        for (int pass = 0; pass < 2; pass++) {
+            void* arg = ((pass == 0) == g_pathArgIsItem) ? (void*)item : (void*)w;
+            const char* p = fnGetModelPath(arg);
+            if (p && !IsBadReadPtr(p, 8) && strstr(p, ".vmdl")) return p;
+        }
+    }
+    return nullptr;
+}
+
+static void SetKnifeModel(void* w, const char* path)
+{
+    // oSetModel is the trampoline to the wrapper we proved takes (entity, const char*).
+    if (oSetModel) oSetModel(w, path);
+    else if (fnChangeModel) fnChangeModel(w, path);
+}
+
 static void ApplyKnife(uint8_t* w)
 {
     uint8_t* item = w + g_offAttrMgr + g_offItem;
     uint16_t* pDef = (uint16_t*)(item + g_offDef);
-    if (*pDef == (uint16_t)g_wantDef) return;                      // already converted
+    bool converted = (*pDef == (uint16_t)g_wantDef);
+    LONG n = 0;
 
-    LONG n = InterlockedIncrement(&g_applied);
-    if (n <= 10) Log("apply: knife %p def %u -> %u", w, (unsigned)*pDef, g_wantDef);
+    if (!converted) {
+        n = InterlockedIncrement(&g_applied);
+        if (n <= 10) Log("apply: knife %p def %u -> %u", w, (unsigned)*pDef, g_wantDef);
+        *pDef = (uint16_t)g_wantDef;
+        *(int32_t*)(item + g_offQuality) = 3;                          // star quality
+        if (g_offSub) *(uint32_t*)(w + g_offSub) = g_wantSub;
+    }
 
-    *pDef = (uint16_t)g_wantDef;
-    *(int32_t*)(item + g_offQuality) = 3;                          // star quality
-    if (g_offSub) *(uint32_t*)(w + g_offSub) = g_wantSub;   // optional until you fill off_subclass
-
-    if (fnGetModelPath && fnChangeModel) {
-        const char* path = fnGetModelPath(g_pathArgIsItem ? (void*)item : (void*)w);
-        if (path && !IsBadReadPtr(path, 8) && strstr(path, ".vmdl")) {
-            if (n <= 10) Log("apply: model path '%s'", path);
-            fnChangeModel(w, path);
-        } else if (n <= 10) {
-            Log("apply: GetModelPath returned nothing usable (try modelpath_arg=weapon/item)");
+    // Set the model right after converting, then keep re-asserting it in case the game resets it.
+    if (!converted || ((uint32_t)g_tick % g_reapply) == 0) {
+        const char* path = PickPath(w, item);
+        if (path) {
+            if (!converted ? (n <= 10) : (InterlockedIncrement(&g_reapplied) <= 5))
+                Log("model: %p -> '%s' (%s)", w, path, oSetModel ? "via hooked wrapper" : "via ChangeModel sig");
+            SetKnifeModel(w, path);
+        } else if (!converted && n <= 10) {
+            Log("model: no usable path (set target_model in the ini).");
         }
     }
-    if (g_offAnimCtrl) {                                            // optional, untested
+
+    if (!converted && g_offAnimCtrl) {                              // optional, untested
         void* ctrl = w + g_offAnimCtrl;
         void** vt = *(void***)ctrl;
         if (vt && !IsBadReadPtr(vt, (size_t)(g_animSlot + 1) * 8))
@@ -340,6 +367,7 @@ static int64_t __fastcall hkFSN(int64_t a1, int stage)
 {
     int64_t r = oFSN(a1, stage);
     if (g_changerOn && (g_stage < 0 || stage == g_stage)) {
+        InterlockedIncrement(&g_tick);
         EnterCriticalSection(&g_cs);
         for (size_t i = 0; i < g_knives.size(); i++) ApplyGuarded((uint8_t*)g_knives[i]);
         LeaveCriticalSection(&g_cs);
@@ -360,6 +388,7 @@ static void SetupKnifeChanger(HMODULE mod, const std::string& ini)
     g_offAnimCtrl = ReadIniNum(ini, "off_animctrl");
     g_animSlot = atoi(ReadIni(ini, "animgraph_slot", "15").c_str());
     g_stage = atoi(ReadIni(ini, "fsn_stage", "-1").c_str());
+    { int r = atoi(ReadIni(ini, "reapply_every", "64").c_str()); g_reapply = r > 0 ? (uint32_t)r : 1; }
     g_pathArgIsItem = ReadIni(ini, "modelpath_arg", "item") != "weapon";
 
     std::string missing;
@@ -412,7 +441,7 @@ static DWORD WINAPI Init(LPVOID)
     InitializeCriticalSection(&g_cs);
     std::string dir = DllDir();
     g_log = fopen((dir + "knife_swap.log").c_str(), "w");
-    Log("knife_swap loaded. BUILD v5 (knife changer).");
+    Log("knife_swap loaded. BUILD v6 (model via hooked wrapper).");
 
     std::string ini = dir + "knife_swap.ini";
     g_target = ReadIni(ini, "target_model", "");
